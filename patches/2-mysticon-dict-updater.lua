@@ -12,7 +12,7 @@ local _ = require("gettext")
 
 logger.info("Applying mysticon dictionary updater patch")
 
-local MYSTICON_SCRIPT_URL = "https://gennaro-tedesco.github.io/mysticon/script.js"
+local MYSTICON_COLLECTIONS_URL = "https://gennaro-tedesco.github.io/mysticon/collections.json"
 local MYSTICON_RAW_BASE = "https://raw.githubusercontent.com/gennaro-tedesco/mysticon/master"
 
 local function fetchUrlToString(url)
@@ -48,59 +48,28 @@ local function downloadFileTo(url, dest_path)
 	return code == 200
 end
 
--- script.js has no JSON: dictionary entries are JS object literals built via
--- `.map()`. Lua patterns can't do balanced-brace matching, so a single
--- lazy pattern across the whole array would happily skip over entries to
--- find the nearest match elsewhere (verified: it does, and silently
--- mismatches title to the wrong entry). Split into per-entry blocks by
--- brace depth first, then match fields within one block at a time.
-local function extractBraceBlocks(text, start_pos)
-	local blocks = {}
-	local i = start_pos or 1
-	local n = #text
-	while i <= n do
-		if text:sub(i, i) == "{" then
-			local depth = 1
-			local j = i + 1
-			while j <= n and depth > 0 do
-				local cj = text:sub(j, j)
-				if cj == "{" then
-					depth = depth + 1
-				elseif cj == "}" then
-					depth = depth - 1
-				end
-				j = j + 1
-			end
-			table.insert(blocks, text:sub(i, j - 1))
-			i = j
-		else
-			i = i + 1
-		end
+-- The collections manifest is a JSON document served by the mysticon site
+-- ({ collections = { { title, format, files = { { path, name } } } } }).
+local function parseMysticonStarDictEntries(json_text)
+	local ok, data = pcall(require("rapidjson").decode, json_text)
+	if not ok or type(data) ~= "table" or type(data.collections) ~= "table" then
+		return {}
 	end
-	return blocks
-end
-
-local function parseMysticonStarDictEntries(js_text)
 	local entries = {}
-	local books_start = js_text:find("books%s*=%s*%[") or 1
-	for _, block in ipairs(extractBraceBlocks(js_text, books_start)) do
-		local title = block:match('title:%s*"([^"]-)"')
-		local format = block:match('format:%s*"([^"]-)"')
-		if title and format == "StarDict" then
-			local files_str = block:match("files:%s*%[(.-)%]%s*%.map")
-			local prefix = block:match("path:%s*`([^`]-)%${n}`")
-			if files_str and prefix then
-				local filenames = {}
-				local ifo_stem
-				for fname in files_str:gmatch('"([^"]-)"') do
-					table.insert(filenames, fname)
-					if fname:match("%.ifo$") then
-						ifo_stem = (fname:gsub("%.ifo$", ""))
+	for _, book in ipairs(data.collections) do
+		if book.format == "StarDict" and type(book.files) == "table" then
+			local files = {}
+			local stem
+			for _, file in ipairs(book.files) do
+				if type(file) == "table" and type(file.path) == "string" and type(file.name) == "string" then
+					table.insert(files, { name = file.name, path = file.path })
+					if file.name:match("%.ifo$") then
+						stem = (file.name:gsub("%.ifo$", ""))
 					end
 				end
-				if ifo_stem then
-					table.insert(entries, { title = title, stem = ifo_stem, prefix = prefix, filenames = filenames })
-				end
+			end
+			if stem then
+				table.insert(entries, { title = book.title, stem = stem, files = files })
 			end
 		end
 	end
@@ -125,10 +94,10 @@ local function updateMysticonDictionary(dictionary_module, ifo, remote)
 
 	local status_msg = showStatus(nil, T(_("Downloading %1…"), ifo.name))
 	local ok_all = true
-	for i, fname in ipairs(remote.filenames) do
-		status_msg = showStatus(status_msg, T(_("Downloading %1 (%2/%3)…"), ifo.name, i, #remote.filenames))
-		local url = MYSTICON_RAW_BASE .. "/" .. remote.prefix .. fname
-		if not downloadFileTo(url, tmp_dir .. fname) then
+	for i, file in ipairs(remote.files) do
+		status_msg = showStatus(status_msg, T(_("Downloading %1 (%2/%3)…"), ifo.name, i, #remote.files))
+		local url = MYSTICON_RAW_BASE .. "/" .. file.path
+		if not downloadFileTo(url, tmp_dir .. file.name) then
 			ok_all = false
 			break
 		end
@@ -154,8 +123,8 @@ local function updateMysticonDictionary(dictionary_module, ifo, remote)
 			os.remove(dict_dir .. name)
 		end
 	end
-	for _, fname in ipairs(remote.filenames) do
-		os.rename(tmp_dir .. fname, dict_dir .. fname)
+	for _, file in ipairs(remote.files) do
+		os.rename(tmp_dir .. file.name, dict_dir .. file.name)
 	end
 	lfs.rmdir(tmp_dir)
 
@@ -182,14 +151,14 @@ end
 
 local function checkMysticonUpdates(dictionary_module, sort_widget)
 	local status_msg = showStatus(nil, _("Checking mysticon…"))
-	local js_text = fetchUrlToString(MYSTICON_SCRIPT_URL)
+	local json_text = fetchUrlToString(MYSTICON_COLLECTIONS_URL)
 	UIManager:close(status_msg)
-	if not js_text then
+	if not json_text then
 		UIManager:show(InfoMessage:new({ text = _("Could not reach mysticon. Are you online?") }))
 		return
 	end
 
-	local remote_entries = parseMysticonStarDictEntries(js_text)
+	local remote_entries = parseMysticonStarDictEntries(json_text)
 	local matches = {}
 	for _, sort_item in ipairs(sort_widget.item_table) do
 		local ifo = sort_item.ifo
